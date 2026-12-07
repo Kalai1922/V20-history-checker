@@ -26,11 +26,13 @@ def find_green_runs(df):
         runs.append((start, len(df) - 1))
     return runs
 
-def analyse_zones(df, min_gain, nifty_up, entry_pct=25.0):
+def analyse_zones(df, min_gain, nifty_up, entry_pct=25.0, max_wait=None):
     """For every V20 zone, trace what happened after price pulled back into it.
     nifty_up: boolean Series (index = dates) saying if Nifty was above its 200 DMA.
     entry_pct: price must TOUCH the lowest entry_pct% of the zone (measured up from the
-    zone low) to count as an entry. Rises above the zone before that touch are ignored."""
+    zone low) to count as an entry. Rises above the zone before that touch are ignored.
+    max_wait: [MY RULE] max calendar days between the zone forming and the entry touch.
+    None means no limit. A later touch is treated as a different setup and not counted."""
     highs, lows, closes = df["High"].values, df["Low"].values, df["Close"].values
     dates = df.index
     n = len(df)
@@ -53,8 +55,11 @@ def analyse_zones(df, min_gain, nifty_up, entry_pct=25.0):
 
         # Entry = first day price TOUCHES the lower part of the zone (not just any close inside it)
         limit = zl + (entry_pct / 100.0) * (zh - zl)
-        entry, broke_before = None, False
+        entry, broke_before, expired = None, False, False
         for j in range(end + 1, n):
+            if max_wait is not None and (dates[j] - dates[end]).days > max_wait:
+                expired = True
+                break
             if lows[j] <= limit:
                 if closes[j] < zl:
                     broke_before = True
@@ -71,8 +76,13 @@ def analyse_zones(df, min_gain, nifty_up, entry_pct=25.0):
         }
 
         if entry is None:
-            status = "Gapped below zone, no entry" if broke_before else "No pullback to zone low yet"
-            rows.append({**base, "Pullback Date": "-", "Entry Close": "-", "Upside From Entry %": "-",
+            if broke_before:
+                status = "Gapped below zone, no entry"
+            elif expired:
+                status = f"Expired (no entry within {max_wait} days)"
+            else:
+                status = "No pullback to zone low yet"
+            rows.append({**base, "Pullback Date": "-", "Days Zone to Entry": "-", "Entry Close": "-", "Upside From Entry %": "-",
                          "Closed Below Low": "-",
                          "Deepest Dip vs Low %": "-", "Days to Reach High": "-",
                          "Result": status, "_kind": "noentry"})
@@ -99,6 +109,7 @@ def analyse_zones(df, min_gain, nifty_up, entry_pct=25.0):
         rows.append({
             **base,
             "Pullback Date": str(dates[entry].date()),
+            "Days Zone to Entry": (dates[entry] - dates[end]).days,
             "Entry Close": round(closes[entry], 2),
             "Upside From Entry %": round((zh - closes[entry]) / closes[entry] * 100, 1),
             "Closed Below Low": str(dates[below].date()) if dipped else "No",
@@ -167,6 +178,10 @@ with st.sidebar:
     min_gain = st.slider("Minimum zone gain (%)", 15.0, 40.0, 20.0, step=1.0)
     entry_pct = st.slider("Entry depth: price must touch the lowest X% of the zone", 10, 100, 25, step=5,
                           help="25 means price must reach the bottom quarter of the zone (measured up from the zone low). 100 means any touch inside the zone counts, which is very generous.")
+    no_limit = st.checkbox("No maximum wait", value=False)
+    max_wait_days = st.slider("Maximum wait: days from zone to entry [MY RULE]", 30, 730, 180, step=30,
+                              disabled=no_limit,
+                              help="If price takes longer than this to come back to the zone low, it is treated as a different setup and not counted.")
     years = st.selectbox("History to check", ["10 years", "5 years", "15 years", "Max"], index=0)
 
 @st.cache_data(show_spinner=False)
@@ -197,7 +212,8 @@ if st.button("Run V20 History Check"):
             cutoff = df.index[-1] - pd.DateOffset(years=int(years.split()[0]))
             df = df[df.index >= cutoff]
 
-        zones = analyse_zones(df, min_gain, nifty_up, entry_pct)
+        max_wait = None if no_limit else max_wait_days
+        zones = analyse_zones(df, min_gain, nifty_up, entry_pct, max_wait)
         if zones.empty:
             st.info("No V20 zones (20%+ green runs) found in this period.")
             st.stop()
@@ -226,7 +242,7 @@ if st.button("Run V20 History Check"):
             st.markdown("**Does the market checkpoint matter for this stock?**")
             st.dataframe(ms, use_container_width=True, hide_index=True)
 
-        line = (f"V20 history ({years}, {min_gain:.0f}%+ zones, entry in lowest {entry_pct}% of zone): {s['resolved']} finished, "
+        line = (f"V20 history ({years}, {min_gain:.0f}%+ zones, entry in lowest {entry_pct}% of zone, max wait {'none' if max_wait is None else str(max_wait) + 'd'}): {s['resolved']} finished, "
                 f"{s['reached']} reached high ({s['dip']} after closing below low), "
                 f"{s['failed']} failed, {s['open']} open. "
                 f"Own history: {s['verdict']}. Market supportive: {mkt_now}.")
